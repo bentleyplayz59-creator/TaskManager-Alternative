@@ -1,5 +1,11 @@
 name: Windows Build
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
@@ -14,14 +20,33 @@ jobs:
         shell: pwsh
         run: |
           $manifest = Get-Content TaskManagerAlternative/app.manifest -Raw
-          if ($manifest -notmatch 'asInvoker') { throw 'asInvoker manifest required' }
-          if ($manifest -match 'requireAdministrator|highestAvailable') { throw 'Elevation is prohibited' }
-      - run: dotnet restore TaskManagerAlternative/TaskManagerAlternative.csproj
-      - run: dotnet build TaskManagerAlternative/TaskManagerAlternative.csproj -c Release --no-restore
-      - run: dotnet publish TaskManagerAlternative/TaskManagerAlternative.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true --output publish/win-x64
+          if ($manifest -notmatch 'requestedExecutionLevel level="asInvoker"') { throw "asInvoker manifest required" }
+          if ($manifest -match 'requireAdministrator|highestAvailable') { throw "Elevation is prohibited" }
+      - name: Restore
+        run: dotnet restore TaskManagerAlternative/TaskManagerAlternative.csproj
+      - name: Compile
+        run: dotnet build TaskManagerAlternative/TaskManagerAlternative.csproj --configuration Release --no-restore
+      - name: Publish complete self-contained EXE
+        run: dotnet publish TaskManagerAlternative/TaskManagerAlternative.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:UseAppHost=true --output publish/win-x64
+      - name: Verify executable exists
+        shell: pwsh
+        run: |
+          $exe = "publish/win-x64/TaskManagerAlternative.exe"
+          if (!(Test-Path $exe)) { throw "Published EXE is missing: $exe" }
+          if ((Get-Item $exe).Length -lt 1000000) { throw "Published EXE is unexpectedly small." }
+          Write-Host "Verified complete executable: $exe"
+          Get-Item $exe | Select-Object Name, Length
       - name: Package portable ZIP
         shell: pwsh
         run: Compress-Archive -Path publish/win-x64/* -DestinationPath TaskManagerAlternative-win-x64.zip -Force
+      - name: Verify ZIP contains EXE
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [IO.Compression.ZipFile]::OpenRead("TaskManagerAlternative-win-x64.zip")
+          try {
+            if (!$zip.Entries.Name.Contains("TaskManagerAlternative.exe")) { throw "ZIP does not contain the application EXE." }
+          } finally { $zip.Dispose() }
       - uses: actions/upload-artifact@v4
         with:
           name: TaskManagerAlternative-win-x64
@@ -29,7 +54,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Publish release
-        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: TaskManagerAlternative-win-x64.zip
