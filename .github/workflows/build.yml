@@ -1,0 +1,45 @@
+name: Build Windows App
+on:
+  push:
+    branches: [ main ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - run: dotnet restore TaskManagerAlternative/TaskManagerAlternative.csproj
+      - run: dotnet build TaskManagerAlternative/TaskManagerAlternative.csproj -c Release --no-restore
+      - name: Publish self-contained x64
+        run: dotnet publish TaskManagerAlternative/TaskManagerAlternative.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true --output publish/win-x64
+      - name: Verify non-elevated manifest
+        shell: pwsh
+        run: |
+          $m = Get-Content TaskManagerAlternative/app.manifest -Raw
+          if ($m -notmatch "requestedExecutionLevel level=`"asInvoker`"") { throw "asInvoker manifest required" }
+          if ($m -match "requireAdministrator|highestAvailable") { throw "Elevation is prohibited" }
+      - name: Package portable ZIP
+        shell: pwsh
+        run: Compress-Archive -Path publish/win-x64/* -DestinationPath TaskManagerAlternative-win-x64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TaskManagerAlternative-win-x64
+          path: TaskManagerAlternative-win-x64.zip
+          if-no-files-found: error
+          retention-days: 30
+      - name: Create release assets
+        if: startsWith(github.ref, "refs/tags/v")
+        uses: softprops/action-gh-release@v2
+        with:
+          files: TaskManagerAlternative-win-x64.zip
+          generate_release_notes: true
