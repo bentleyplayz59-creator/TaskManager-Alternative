@@ -88,8 +88,8 @@ public partial class MainWindow : Window
   try{
    using var run=Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
    using var disabled=Registry.CurrentUser.CreateSubKey(@"Software\TaskManagerAlternative\DisabledStartup");
-   if(row.Disabled){using var backup=disabled.OpenSubKey(row.Name,false);object? value=backup?.GetValue("Command");if(value==null)throw new InvalidOperationException("Saved startup command was not found.");run.SetValue(row.Name,value,RegistryValueKind.String);disabled.DeleteSubKeyTree(row.Name,false);}
-   else{object? value=run.GetValue(row.Name);if(value==null)throw new InvalidOperationException("Startup entry no longer exists.");using var item=disabled.CreateSubKey(row.Name);item.SetValue("Command",value.ToString()??"");run.DeleteValue(row.Name,false);}
+   if(row.Disabled){object? value=disabled.GetValue(row.Name);if(value==null)throw new InvalidOperationException("Saved startup command was not found.");run.SetValue(row.Name,value.ToString()??"");disabled.DeleteValue(row.Name,false);}
+   else{object? value=run.GetValue(row.Name);if(value==null)throw new InvalidOperationException("Startup entry no longer exists.");disabled.SetValue(row.Name,value.ToString()??"");run.DeleteValue(row.Name,false);}
    RefreshStartup();StatusText.Text=row.Disabled?"Startup entry enabled.":"Startup entry disabled for this user.";
   }catch(Exception ex){StatusText.Text="Startup change failed: "+ex.Message;}
  }
