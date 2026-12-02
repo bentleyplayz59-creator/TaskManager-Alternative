@@ -1,45 +1,150 @@
-name: Windows Build
+name: Build, Preview, and Package
 on:
   push:
     branches: [ main ]
     tags: [ "v*" ]
+    paths-ignore:
+      - 'Screenshots/**'
   pull_request:
     branches: [ main ]
+    paths-ignore:
+      - 'Screenshots/**'
   workflow_dispatch:
+
 permissions:
   contents: write
+
 jobs:
-  build:
+  build-preview-package:
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
+
       - name: Verify non-admin manifest
         shell: pwsh
         run: |
           $manifest = Get-Content TaskManagerAlternative/app.manifest -Raw
           if ($manifest -notmatch 'requestedExecutionLevel level="asInvoker"') { throw "asInvoker manifest required" }
           if ($manifest -match 'requireAdministrator|highestAvailable') { throw "Elevation is prohibited" }
-      - name: Restore
+
+      - name: Restore dependencies
         run: dotnet restore TaskManagerAlternative/TaskManagerAlternative.csproj
-      - name: Compile
+
+      - name: Compile application
         run: dotnet build TaskManagerAlternative/TaskManagerAlternative.csproj --configuration Release --no-restore
-      - name: Publish complete self-contained EXE
+
+      - name: Publish portable Windows application
         run: dotnet publish TaskManagerAlternative/TaskManagerAlternative.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -p:UseAppHost=true --output publish/win-x64
-      - name: Verify executable exists
+
+      - name: Verify published executable
         shell: pwsh
         run: |
           $exe = "publish/win-x64/TaskManagerAlternative.exe"
           if (!(Test-Path $exe)) { throw "Published EXE is missing: $exe" }
           if ((Get-Item $exe).Length -lt 1000000) { throw "Published EXE is unexpectedly small." }
-          Write-Host "Verified complete executable: $exe"
           Get-Item $exe | Select-Object Name, Length
-      - name: Package portable ZIP
+
+      - name: Render every WPF tab to repository screenshots
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName PresentationFramework
+          Add-Type -AssemblyName PresentationCore
+          Add-Type -AssemblyName WindowsBase
+          Add-Type -AssemblyName System.Xaml
+          $assemblyPath = Join-Path $PWD 'TaskManagerAlternative/bin/Release/net8.0-windows/TaskManagerAlternative.dll'
+          if (-not (Test-Path $assemblyPath)) { throw "Missing assembly: $assemblyPath" }
+          $resolver = [System.Runtime.Loader.AssemblyDependencyResolver]::new($assemblyPath)
+          [System.Runtime.Loader.AssemblyLoadContext]::Default.add_Resolving({
+            param($context, $name)
+            $path = $resolver.ResolveAssemblyToPath($name)
+            if ($path) { return $context.LoadFromAssemblyPath($path) }
+            return $null
+          }.GetNewClosure())
+          [System.Runtime.Loader.AssemblyLoadContext]::Default.LoadFromAssemblyPath($assemblyPath) | Out-Null
+          $type = [System.Runtime.Loader.AssemblyLoadContext]::Default.Assemblies |
+            Where-Object { $_.GetType('TaskManagerAlternative.MainWindow', $false) } |
+            Select-Object -First 1
+          if ($null -eq $type) { throw 'Could not load TaskManagerAlternative.MainWindow.' }
+          $window = [Activator]::CreateInstance($type.GetType('TaskManagerAlternative.MainWindow', $true))
+          $window.Width = 1440
+          $window.Height = 960
+          $window.WindowStartupLocation = [System.Windows.WindowStartupLocation]::Manual
+          $window.ShowInTaskbar = $false
+          $window.Show()
+          $window.UpdateLayout()
+          function Find-Tabs([System.Windows.DependencyObject] $node) {
+            if ($node -is [System.Windows.Controls.TabControl]) { return $node }
+            foreach ($item in [System.Windows.LogicalTreeHelper]::GetChildren($node)) {
+              if ($item -is [System.Windows.DependencyObject]) {
+                $found = Find-Tabs $item
+                if ($null -ne $found) { return $found }
+              }
+            }
+            return $null
+          }
+          $tabs = Find-Tabs $window
+          if ($null -eq $tabs) { throw 'TabControl not found in WPF logical tree.' }
+          $names = @('processes','performance','startup-apps','services','users','details','app-history')
+          New-Item -ItemType Directory Screenshots -Force | Out-Null
+          for ($i = 0; $i -lt $tabs.Items.Count; $i++) {
+            $tabs.SelectedIndex = $i
+            $window.UpdateLayout()
+            [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
+            Start-Sleep -Milliseconds 500
+            $w = [int][Math]::Ceiling($window.ActualWidth)
+            $h = [int][Math]::Ceiling($window.ActualHeight)
+            if ($w -lt 100 -or $h -lt 100) { throw "Invalid WPF render dimensions: $w x $h" }
+            $bitmap = [System.Windows.Media.Imaging.RenderTargetBitmap]::new($w,$h,96,96,[System.Windows.Media.PixelFormats]::Pbgra32)
+            $bitmap.Render($window)
+            $encoder = [System.Windows.Media.Imaging.PngBitmapEncoder]::new()
+            $encoder.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($bitmap))
+            $name = if ($i -lt $names.Count) { $names[$i] } else { "tab-$i" }
+            $stream = [System.IO.File]::Create((Join-Path Screenshots "$name.png"))
+            try { $encoder.Save($stream) } finally { $stream.Dispose() }
+            Write-Host "Captured $name ($w x $h)"
+          }
+          $window.Close()
+
+      - name: Validate screenshot output
+        shell: pwsh
+        run: |
+          $files = @(Get-ChildItem Screenshots -Filter *.png)
+          if ($files.Count -lt 1) { throw 'No screenshot PNGs were generated.' }
+          foreach ($file in $files) {
+            if ($file.Length -lt 10000) { throw "Screenshot is unexpectedly small: $($file.Name)" }
+            Write-Host "$($file.Name): $($file.Length) bytes"
+          }
+
+      - name: Commit screenshots to repository
+        if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Screenshots/*.png
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 1) {
+            git commit -m "Update generated UI screenshots [skip ci]"
+            if ($LASTEXITCODE -ne 0) { throw "Screenshot commit failed." }
+            git push
+            if ($LASTEXITCODE -ne 0) { throw "Screenshot push failed." }
+          } elseif ($LASTEXITCODE -ne 0) {
+            throw "Could not inspect staged screenshot changes."
+          } else {
+            Write-Host "Screenshots are already current."
+          }
+
+      - name: Package portable application ZIP
         shell: pwsh
         run: Compress-Archive -Path publish/win-x64/* -DestinationPath TaskManagerAlternative-win-x64.zip -Force
-      - name: Verify ZIP contains EXE
+
+      - name: Verify ZIP contains application EXE
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -47,13 +152,16 @@ jobs:
           try {
             if (!$zip.Entries.Name.Contains("TaskManagerAlternative.exe")) { throw "ZIP does not contain the application EXE." }
           } finally { $zip.Dispose() }
-      - uses: actions/upload-artifact@v4
+
+      - name: Upload downloadable application artifact
+        uses: actions/upload-artifact@v4
         with:
           name: TaskManagerAlternative-win-x64
           path: TaskManagerAlternative-win-x64.zip
           if-no-files-found: error
           retention-days: 30
-      - name: Publish release
+
+      - name: Publish tagged release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
