@@ -27,7 +27,7 @@ jobs:
           dotnet build TaskManagerAlternative/TaskManagerAlternative.csproj -c Release --no-restore
           if ($LASTEXITCODE -ne 0) { throw "Build failed: $LASTEXITCODE" }
       - name: Render WPF tabs to PNG
-        shell: powershell
+        shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           Add-Type -AssemblyName PresentationFramework
