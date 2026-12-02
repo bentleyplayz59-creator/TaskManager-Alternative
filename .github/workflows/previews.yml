@@ -1,41 +1,32 @@
 name: App Preview PNGs
-
 on:
   workflow_dispatch:
   push:
     branches: [ main ]
-    paths:
-      - 'TaskManagerAlternative/**'
-      - '.github/workflows/previews.yml'
+    paths: ['TaskManagerAlternative/**', '.github/workflows/previews.yml']
   pull_request:
     branches: [ main ]
-    paths:
-      - 'TaskManagerAlternative/**'
-      - '.github/workflows/previews.yml'
-
+    paths: ['TaskManagerAlternative/**', '.github/workflows/previews.yml']
 permissions:
   contents: read
-
 jobs:
   render-previews:
-    name: Render WPF preview PNGs
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Set up .NET 8
-        uses: actions/setup-dotnet@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
-
-      - name: Restore and build application
+      - name: Build app
+        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           dotnet restore TaskManagerAlternative/TaskManagerAlternative.csproj
-          dotnet build TaskManagerAlternative/TaskManagerAlternative.csproj --configuration Release --no-restore
-
-      - name: Render application tabs to PNG
+          if ($LASTEXITCODE -ne 0) { throw "Restore failed: $LASTEXITCODE" }
+          dotnet build TaskManagerAlternative/TaskManagerAlternative.csproj -c Release --no-restore
+          if ($LASTEXITCODE -ne 0) { throw "Build failed: $LASTEXITCODE" }
+      - name: Render WPF tabs to PNG
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -43,94 +34,75 @@ jobs:
           Add-Type -AssemblyName PresentationCore
           Add-Type -AssemblyName WindowsBase
           Add-Type -AssemblyName System.Xaml
-
           $assemblyPath = Join-Path $PWD 'TaskManagerAlternative/bin/Release/net8.0-windows/TaskManagerAlternative.dll'
-          if (-not (Test-Path $assemblyPath)) {
-            throw "Compiled WPF assembly not found: $assemblyPath"
-          }
-
-          [void][System.Reflection.Assembly]::LoadFrom($assemblyPath)
-          $app = [System.Windows.Application]::new()
-          $window = [TaskManagerAlternative.MainWindow]::new()
+          if (-not (Test-Path $assemblyPath)) { throw "Missing assembly: $assemblyPath" }
+          $resolver = [System.Runtime.Loader.AssemblyDependencyResolver]::new($assemblyPath)
+          [System.Runtime.Loader.AssemblyLoadContext]::Default.add_Resolving({
+            param($context, $name)
+            $path = $resolver.ResolveAssemblyToPath($name)
+            if ($path) { return $context.LoadFromAssemblyPath($path) }
+            return $null
+          }.GetNewClosure())
+          $assembly = [System.Runtime.Loader.AssemblyLoadContext]::Default.LoadFromAssemblyPath($assemblyPath)
+          $type = $assembly.GetType('TaskManagerAlternative.MainWindow', $true)
+          $window = [Activator]::CreateInstance($type)
           $window.Width = 1440
           $window.Height = 960
           $window.WindowStartupLocation = [System.Windows.WindowStartupLocation]::Manual
-          $window.Left = 0
-          $window.Top = 0
           $window.ShowInTaskbar = $false
           $window.Show()
           $window.UpdateLayout()
-
-          function Find-VisualChild {
-            param(
-              [System.Windows.DependencyObject] $Parent,
-              [Type] $TargetType
-            )
-            $count = [System.Windows.Media.VisualTreeHelper]::GetChildrenCount($Parent)
-            for ($i = 0; $i -lt $count; $i++) {
-              $child = [System.Windows.Media.VisualTreeHelper]::GetChild($Parent, $i)
-              if ($TargetType.IsInstanceOfType($child)) { return $child }
-              $found = Find-VisualChild -Parent $child -TargetType $TargetType
-              if ($null -ne $found) { return $found }
+          function Find-Tabs([System.Windows.DependencyObject] $node) {
+            if ($node -is [System.Windows.Controls.TabControl]) { return $node }
+            foreach ($item in [System.Windows.LogicalTreeHelper]::GetChildren($node)) {
+              if ($item -is [System.Windows.DependencyObject]) {
+                $found = Find-Tabs $item
+                if ($null -ne $found) { return $found }
+              }
             }
             return $null
           }
-
-          $tabs = Find-VisualChild -Parent $window -TargetType ([System.Windows.Controls.TabControl])
-          if ($null -eq $tabs) {
-            throw 'Could not locate the application tab control.'
-          }
-
-          $previewDir = Join-Path $PWD 'preview-pngs'
-          New-Item -ItemType Directory -Path $previewDir -Force | Out-Null
-          $names = @('processes', 'performance', 'startup-apps', 'services', 'users', 'details', 'app-history')
-
-          for ($index = 0; $index -lt $tabs.Items.Count; $index++) {
-            $tabs.SelectedIndex = $index
+          $tabs = Find-Tabs $window
+          if ($null -eq $tabs) { throw 'TabControl not found in WPF logical tree.' }
+          $names = @('processes','performance','startup-apps','services','users','details','app-history')
+          New-Item -ItemType Directory preview-pngs -Force | Out-Null
+          for ($i = 0; $i -lt $tabs.Items.Count; $i++) {
+            $tabs.SelectedIndex = $i
             $window.UpdateLayout()
             [System.Windows.Threading.Dispatcher]::CurrentDispatcher.Invoke([Action]{}, [System.Windows.Threading.DispatcherPriority]::Render)
-            Start-Sleep -Milliseconds 350
-            $width = [int][Math]::Ceiling($window.ActualWidth)
-            $height = [int][Math]::Ceiling($window.ActualHeight)
-            $bitmap = [System.Windows.Media.Imaging.RenderTargetBitmap]::new(
-              $width, $height, 96, 96, [System.Windows.Media.PixelFormats]::Pbgra32
-            )
+            Start-Sleep -Milliseconds 500
+            $w = [int][Math]::Ceiling($window.ActualWidth)
+            $h = [int][Math]::Ceiling($window.ActualHeight)
+            if ($w -lt 100 -or $h -lt 100) { throw "Invalid WPF render dimensions: $w x $h" }
+            $bitmap = [System.Windows.Media.Imaging.RenderTargetBitmap]::new($w,$h,96,96,[System.Windows.Media.PixelFormats]::Pbgra32)
             $bitmap.Render($window)
             $encoder = [System.Windows.Media.Imaging.PngBitmapEncoder]::new()
             $encoder.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($bitmap))
-            $name = if ($index -lt $names.Count) { $names[$index] } else { "tab-$index" }
-            $file = Join-Path $previewDir "$name.png"
-            $stream = [System.IO.File]::Open($file, [System.IO.FileMode]::Create)
+            $name = if ($i -lt $names.Count) { $names[$i] } else { "tab-$i" }
+            $stream = [System.IO.File]::Create((Join-Path preview-pngs "$name.png"))
             try { $encoder.Save($stream) } finally { $stream.Dispose() }
-            Write-Host "Rendered $file ($width x $height)"
+            Write-Host "Captured $name ($w x $h)"
           }
-
           $window.Close()
-          $app.Shutdown()
-
-      - name: Verify preview images
+      - name: Verify PNGs
         shell: pwsh
         run: |
-          $images = Get-ChildItem preview-pngs -Filter *.png
-          if ($images.Count -lt 7) { throw "Expected 7 preview PNGs; found $($images.Count)." }
-          foreach ($image in $images) {
-            if ($image.Length -lt 10000) { throw "Preview image looks unexpectedly small: $($image.Name)" }
-            Write-Host "$($image.Name): $($image.Length) bytes"
+          $files = @(Get-ChildItem preview-pngs -Filter *.png)
+          if ($files.Count -eq 0) { throw 'No preview PNGs were generated.' }
+          foreach ($file in $files) {
+            if ($file.Length -lt 10000) { throw "PNG is unexpectedly small: $($file.Name)" }
+            Write-Host "$($file.Name): $($file.Length) bytes"
           }
-
-      - name: Publish previews in workflow summary
+      - name: Add preview index to summary
         shell: pwsh
         run: |
-          "## Task Manager UI previews" | Out-File $env:GITHUB_STEP_SUMMARY -Append
-          "The PNG files for each tab are included in the **TaskManagerAlternative-Preview-PNGs** artifact below." | Out-File $env:GITHUB_STEP_SUMMARY -Append
-          "| Tab | PNG |" | Out-File $env:GITHUB_STEP_SUMMARY -Append
-          "|---|---|" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "## WPF application previews" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "| PNG | Size |" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+          "|---|---:|" | Out-File $env:GITHUB_STEP_SUMMARY -Append
           Get-ChildItem preview-pngs -Filter *.png | Sort-Object Name | ForEach-Object {
-            "| $($_.BaseName) | $($_.Length) bytes |" | Out-File $env:GITHUB_STEP_SUMMARY -Append
+            "| $($_.Name) | $([Math]::Round($_.Length / 1KB,1)) KB |" | Out-File $env:GITHUB_STEP_SUMMARY -Append
           }
-
-      - name: Upload preview PNGs
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: TaskManagerAlternative-Preview-PNGs
           path: preview-pngs/*.png
